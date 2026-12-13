@@ -121,6 +121,12 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
     /// `filter.filter_len()` must not exceed `views.len()`.
     unsafe fn append_views_by_filter(&mut self, views: &[u128], filter: &FilterPredicate) {
         let selected_count = filter.count();
+        if selected_count > 0
+            && selected_count < filter.filter_len()
+            && filter.try_append_native_simd(&mut self.views, views)
+        {
+            return;
+        }
         let current_len = self.views.len();
         self.views.reserve(selected_count);
 

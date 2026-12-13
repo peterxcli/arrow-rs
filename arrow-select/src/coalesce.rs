@@ -875,15 +875,9 @@ impl BatchCoalescer {
 impl BatchCoalescer {
     fn filter_predicate_for_batch(
         batch: &RecordBatch,
-        mut filter_builder: FilterBuilder,
+        filter_builder: FilterBuilder,
     ) -> FilterPredicate {
-        if batch.num_columns() > 1
-            || (batch.num_columns() > 0
-                && FilterBuilder::is_optimize_beneficial(batch.schema_ref().field(0).data_type()))
-        {
-            filter_builder = filter_builder.optimize();
-        }
-        filter_builder.build()
+        filter_builder.build_for_batch(batch.schema_ref())
     }
 
     fn push_batch_with_filtered_columns(

@@ -22,6 +22,10 @@ use arrow_data::bit_iterator::{BitIndexIterator, BitSliceIterator};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::*;
 
+#[path = "filter_avx512.rs"]
+mod filter_avx512;
+pub use filter_avx512::{FilterSimdMode, filter_simd_mode, set_filter_simd_mode};
+
 /// If the filter selects more than this fraction of rows, use
 /// [`SlicesIterator`] to copy ranges of values. Otherwise iterate
 /// over individual rows using [`IndexIterator`]
@@ -228,19 +232,7 @@ pub fn filter_record_batch(
     record_batch: &RecordBatch,
     predicate: &BooleanArray,
 ) -> Result<RecordBatch, ArrowError> {
-    let mut filter_builder = FilterBuilder::new(predicate);
-    let num_cols = record_batch.num_columns();
-    if num_cols > 1
-        || (num_cols > 0
-            && FilterBuilder::is_optimize_beneficial(
-                record_batch.schema_ref().field(0).data_type(),
-            ))
-    {
-        // Only optimize if filtering more than one column or if the column contains multiple internal arrays
-        // Otherwise, the overhead of optimization can be more than the benefit
-        filter_builder = filter_builder.optimize();
-    }
-    let filter = filter_builder.build();
+    let filter = FilterBuilder::new(predicate).build_for_batch(record_batch.schema_ref());
 
     filter.filter_record_batch(record_batch)
 }
@@ -332,6 +324,26 @@ impl FilterBuilder {
             DataType::Union(fields, UnionMode::Sparse) => !fields.is_empty(),
             _ => false,
         }
+    }
+
+    /// Construct the final `FilterPredicate`, automatically optimizing for `schema`
+    /// unless all columns use direct SIMD mask compaction.
+    pub(crate) fn build_for_batch(mut self, schema: &Schema) -> FilterPredicate {
+        if !self.optimize {
+            let count = self.count.unwrap_or_else(|| self.filter.true_count());
+            self.count = Some(count);
+            let num_cols = schema.fields().len();
+            let skip_optimize =
+                filter_avx512::should_skip_record_batch_optimize(schema, self.filter.len(), count);
+            if !skip_optimize
+                && (num_cols > 1
+                    || (num_cols > 0
+                        && FilterBuilder::is_optimize_beneficial(schema.field(0).data_type())))
+            {
+                self.optimize = true;
+            }
+        }
+        self.build()
     }
 
     /// Construct the final `FilterPredicate`
@@ -537,6 +549,17 @@ impl FilterPredicate {
     pub(crate) fn uses_sparse_indices(&self) -> bool {
         self.count <= self.filter.len() / 64
             && matches!(self.strategy, IterationStrategy::Indices(_))
+    }
+
+    /// Appends filtered native values directly into `dst` if AVX-512 mask compaction applies.
+    #[inline]
+    pub(crate) fn try_append_native_simd<T: ArrowNativeType>(
+        &self,
+        dst: &mut Vec<T>,
+        values: &[T],
+    ) -> bool {
+        let has_precomputed_indices = matches!(self.strategy, IterationStrategy::Indices(_));
+        filter_avx512::try_append_native_avx512(dst, values, self, has_precomputed_indices)
     }
 
     /// Return a [`FilterSelection`] for iterating over the rows selected by
@@ -844,9 +867,13 @@ pub(crate) struct Packer {
 impl Packer {
     #[inline(always)]
     pub(crate) fn push(&mut self, values: u64, mask: u64) -> Option<u64> {
-        let bits = bit_util::compress(values, mask);
+        self.push_compressed(bit_util::compress(values, mask), mask.count_ones())
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_compressed(&mut self, bits: u64, kept: u32) -> Option<u64> {
         self.current |= bits << self.filled;
-        let total = self.filled + mask.count_ones();
+        let total = self.filled + kept;
         if total < 64 {
             self.filled = total;
             return None;
@@ -873,6 +900,9 @@ impl Packer {
 #[inline(never)]
 fn filter_bits_compress(buffer: &BooleanBuffer, predicate: &FilterPredicate) -> Buffer {
     assert!(buffer.len() >= predicate.filter.len());
+    if let Some(buf) = filter_avx512::try_filter_bits_bmi2(buffer, predicate) {
+        return buf;
+    }
     let mask_chunks = predicate.filter.values().bit_chunks();
     let value_chunks = BitChunks::new(buffer.values(), buffer.offset(), predicate.filter.len());
     // `predicate.count` is the filter's set bit count, which determines the
@@ -943,6 +973,13 @@ pub(crate) fn filter_native<T: ArrowNativeType>(
     predicate: &FilterPredicate,
 ) -> Buffer {
     assert!(values.len() >= predicate.filter.len());
+
+    let has_precomputed_indices = matches!(predicate.strategy, IterationStrategy::Indices(_));
+    if let Some(buf) =
+        filter_avx512::try_filter_native_avx512(values, predicate, has_precomputed_indices)
+    {
+        return buf;
+    }
 
     match &predicate.strategy {
         IterationStrategy::SlicesIterator => {
@@ -2893,5 +2930,117 @@ mod tests {
         ]);
         let filter = FilterBuilder::new(&predicate).optimize().build();
         filter.filter_nulls(Some(&nulls));
+    }
+
+    #[test]
+    fn test_avx512_all_widths_and_modes() {
+        let mut rng = StdRng::seed_from_u64(20261220);
+        let lens = [0, 1, 15, 16, 31, 63, 64, 65, 127, 128, 300, 1025, 4099];
+        let selectivities = [0.0, 0.005, 0.02, 0.15, 0.5, 0.85, 0.99, 1.0];
+        let arr_offsets = [0, 3, 17];
+        let pred_offsets = [0, 5, 67];
+
+        for len in lens {
+            for sel in selectivities {
+                for arr_off in arr_offsets {
+                    for pred_off in pred_offsets {
+                        let total_arr = len + arr_off + 3;
+                        let total_pred = len + pred_off;
+                        let mask_vec: Vec<Option<bool>> = (0..total_pred)
+                            .map(|_| {
+                                if rng.random_bool(0.05) {
+                                    None
+                                } else {
+                                    Some(rng.random_bool(sel))
+                                }
+                            })
+                            .collect();
+                        let pred_arr = BooleanArray::from(mask_vec).slice(pred_off, len);
+
+                        let u8_arr = UInt8Array::from(
+                            (0..total_arr)
+                                .map(|i| rng.random_bool(0.8).then_some((i % 251) as u8))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+                        let i16_arr = Int16Array::from(
+                            (0..total_arr)
+                                .map(|i| rng.random_bool(0.8).then_some(i as i16))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+                        let i32_arr = Int32Array::from(
+                            (0..total_arr)
+                                .map(|i| rng.random_bool(0.8).then_some(i as i32 * 7 - 3))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+                        let i64_arr = Int64Array::from(
+                            (0..total_arr)
+                                .map(|i| rng.random_bool(0.8).then_some(i as i64 * 13))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+                        let dec_arr = Decimal128Array::from(
+                            (0..total_arr)
+                                .map(|i| rng.random_bool(0.8).then_some(i as i128 * 1_000_000_007))
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+                        let sv_arr = StringViewArray::from(
+                            (0..total_arr)
+                                .map(|i| {
+                                    rng.random_bool(0.85).then(|| {
+                                        if i % 2 == 0 {
+                                            format!("s{i}")
+                                        } else {
+                                            format!("long_string_payload_over_twelve_bytes_{i}")
+                                        }
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .slice(arr_off, len + 2);
+
+                        let arrays: [&dyn Array; 6] =
+                            [&u8_arr, &i16_arr, &i32_arr, &i64_arr, &dec_arr, &sv_arr];
+
+                        for arr in arrays {
+                            set_filter_simd_mode(FilterSimdMode::ForceScalar);
+                            let expected_lazy = filter(arr, &pred_arr).unwrap();
+                            let expected_opt = FilterBuilder::new(&pred_arr)
+                                .optimize()
+                                .build()
+                                .filter(arr)
+                                .unwrap();
+                            assert_eq!(expected_lazy.as_ref(), expected_opt.as_ref());
+
+                            for mode in [FilterSimdMode::ForceAvx512, FilterSimdMode::Adaptive] {
+                                set_filter_simd_mode(mode);
+                                let got_lazy = filter(arr, &pred_arr).unwrap();
+                                let got_opt = FilterBuilder::new(&pred_arr)
+                                    .optimize()
+                                    .build()
+                                    .filter(arr)
+                                    .unwrap();
+                                assert_eq!(
+                                    got_lazy.as_ref(),
+                                    expected_lazy.as_ref(),
+                                    "mismatch lazy mode={mode:?} dt={:?} len={len} sel={sel}",
+                                    arr.data_type()
+                                );
+                                assert_eq!(
+                                    got_opt.as_ref(),
+                                    expected_lazy.as_ref(),
+                                    "mismatch opt mode={mode:?} dt={:?} len={len} sel={sel}",
+                                    arr.data_type()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set_filter_simd_mode(FilterSimdMode::Adaptive);
     }
 }
