@@ -180,6 +180,15 @@ impl<T: ArrowPrimitiveType + Debug> InProgressArray for InProgressPrimitiveArray
         let source_len = primitive_source::<T>(self.source.as_ref())?.len();
         check_filter_len(filter, source_len)?;
 
+        if filter.count() > 0 && filter.count() < filter.filter_len() {
+            self.ensure_capacity();
+            let s = primitive_source::<T>(self.source.as_ref())?;
+            if filter.try_append_native_simd(&mut self.current, s.values()) {
+                append_filtered_nulls(&mut self.nulls, s.nulls(), filter);
+                return Ok(());
+            }
+        }
+
         match filter.selection() {
             FilterSelection::Indices(indices) => {
                 self.ensure_capacity();
